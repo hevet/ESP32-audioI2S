@@ -389,7 +389,7 @@ private:
         CODEC_VORBIS = 7,
         CODEC_OGG = 8
     };
-    const char *codecname[10] = {"unknown", "WAV", "MP3", "AAC", "M4A", "FLAC", "OPUS", "VORBIS", "OGG"};
+    const char *codecname[10] = {" ", "WAV", "MP3", "AAC", "M4A", "FLAC", "OPUS", "VORBIS", "OGG"};
     const float est_compression[10] = {1.0f, 1.0f, 11.0f, 9.0f, 9.0f, 2.0f, 12.0f, 8.0f, 1.0f};
     enum : int
     {
