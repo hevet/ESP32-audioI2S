@@ -3051,6 +3051,8 @@ bool Audio::pauseResume() {
             m_outBuff.clear();
             memset(m_resamplesBuff.get(), 0, m_resamplesBuffSize * sizeof(int16_t)); // Clear SamplesBuffer
             m_validSamples = 0;
+            m_caSa.sourceWordsConsumed = 0;
+            m_caSa.resampled = false;
         }
     }
     xSemaphoreGive(mutex_audioTask);
@@ -5501,7 +5503,7 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
     }
     if (m_codec == CODEC_MP3) {
         if (res == MP3Decoder::MP3_NEED_RESTART) {
-            info(*this, Audio::evt_info, "" ANSI_ESC_RED "Network error" ANSI_ESC_RESET "");
+            info(*this, Audio::evt_info, "Network error");
             connecttohost(m_lastHost.get());
             return 0;
         }
@@ -5511,7 +5513,7 @@ uint32_t Audio::decodeError(int8_t res, uint8_t* data, int32_t bytesDecoded) {
         for (int i = 0; i < 10; i++) { printf("0x%02X ", data[i]); }
         printf("\n");
         if (res == FlacDecoder::FLAC_STOP) {
-            info(*this, Audio::evt_info, "" ANSI_ESC_RED "FLAC stopped" ANSI_ESC_RESET "");
+            info(*this, Audio::evt_info, "FLAC stopped");
             stopSong();
             return 0;
         }
@@ -7826,7 +7828,7 @@ uint64_t Audio::bigEndian(uint8_t* base, uint8_t numBytes, uint8_t shiftLeft) {
         result |= (uint64_t)(*(base + i)) << ((numBytes - i - 1) * shiftLeft); // Make sure the calculation is done correctly
     }
     if (result > SIZE_MAX) {
-        printf(ANSI_ESC_RED "range overflow\n" ANSI_ESC_RESET);
+        AUDIO_LOG_ERROR("range overflow");
         return 0;
     }
     return result;
