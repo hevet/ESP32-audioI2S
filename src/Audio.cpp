@@ -3381,11 +3381,11 @@ void Audio::loop() {
                     httpPrint(host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER;
                 } else { // host == NULL means connect to m3u8 URL
-                    if (m_lVar.no_host_timer > millis()) {
+                    if (m_lVar.no_host_timer && millis() - m_lVar.no_host_timer < 10000) {
                         // AUDIO_LOG_DEBUG("wait");
                         break;
                     }
-                    if (m_f_stream) m_lVar.no_host_timer = millis() + 10000;
+                    if (m_f_stream) m_lVar.no_host_timer = millis() | 1; // time of this request, 0 = none yet
                     httpPrint(m_m3u8_host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER; // we have a new playlist now
                 }
@@ -3416,7 +3416,7 @@ bool Audio::readPlayListData() {
     uint32_t     t = millis();
 
     auto detectTimeout = [&](uint32_t t, ps_ptr<char> l) -> bool {
-        if (t + 2000 < millis()) {
+        if (millis() - t > 2000) {
             AUDIO_LOG_WARN("Timeout while readPlayListData, {}", l);
             if (m_f_chunked) getChunkSize(0, true);
             return true;
@@ -3465,7 +3465,7 @@ bool Audio::readPlayListData() {
                 if (detectTimeout(t, "super inner while")) goto exit;
 
                 if (ctl == plSize) break;
-                if (plSize == 0 && client.available() == 0) { // have no contentlength and no chunklen
+                if (plSize == 0 && m_client->available() == 0) { // have no contentlength and no chunklen
                     pl[pos] = '\0';
                     break;
                 }
@@ -4743,21 +4743,29 @@ std::vector<ps_ptr<char>> Audio::readHeader() {
     std::vector<ps_ptr<char>> hdr_lines;
     m_httpRespHdrBuff.clear();
 
-    while (true) { // read the header first and store it in m_httpRespHdrBuff
-        int c = audioFileRead(5000);
-        if (c < 0) {
-            AUDIO_LOG_ERROR("timeout");
-            hdr_lines.clear();
-            return hdr_lines;
-        }
+    const uint32_t start = millis();
+    uint32_t       tail = 0; // the last four bytes read, to find the end of the header also when the buffer is full
 
-        if (pos >= m_httpRespHdrBuff.size() - 1) {
-            AUDIO_LOG_WARN("responseHeaderline overflow");
-            m_httpRespHdrBuff[pos] = '\0';
-            break;
+    while (true) { // read the header first and store it in m_httpRespHdrBuff
+        int c = audioFileRead();
+        if (c < 0) {
+            if (millis() - start > 5000) { // for the whole header, not for each byte
+                AUDIO_LOG_ERROR("timeout");
+                hdr_lines.clear();
+                return hdr_lines;
+            }
+            vTaskDelay(10 / portTICK_PERIOD_MS);
+            continue;
         }
-        m_httpRespHdrBuff[pos++] = c;
-        if (m_httpRespHdrBuff.ends_with("\r\n\r\n") || m_httpRespHdrBuff.ends_with("\n\n")) break;
+        tail = (tail << 8) | (uint8_t)c;
+
+        if (pos < m_httpRespHdrBuff.size() - 1) {
+            m_httpRespHdrBuff[pos++] = c;
+        } else if (pos == m_httpRespHdrBuff.size() - 1) { // header longer than the buffer: read on to its end, so that the stream data starts in the right place
+            AUDIO_LOG_WARN("responseHeaderline overflow");
+            pos++;
+        }
+        if (tail == 0x0D0A0D0A || (tail & 0xFFFF) == 0x0A0A) break;
     }
 
     pos = 0;
@@ -4859,8 +4867,8 @@ Audio::HeaderResult Audio::parseHeaderLine(ps_ptr<char> name, ps_ptr<char> value
         return HeaderResult::Continue;
     }
 
-    else if (name.equals_icase("server:")) {
-        info(*this, Audio::evt_info, "{}; {}", name, value);
+    else if (name.equals_icase("server")) {
+        info(*this, Audio::evt_info, "{}: {}", name, value);
         return HeaderResult::Continue;
     }
 
@@ -5056,7 +5064,7 @@ bool Audio::initializeDecoder() {
     if (type) {
         m_decoder = createDecoder(type);
         if (!m_decoder || !m_decoder->init(m_outbuffSize)) {
-            AUDIO_LOG_ERROR("The {Decoder could not be initialized", type);
+            AUDIO_LOG_ERROR("The {} decoder could not be initialized", type);
             stopSong();
             return false;
         }
@@ -6023,12 +6031,12 @@ int32_t Audio::audioFileRead() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int32_t Audio::audioFileRead(uint16_t timeout_ms) {
     int32_t  res = -1;
-    uint32_t timeout = millis() + timeout_ms;
+    uint32_t start = millis();
 
     while (true) {
         res = audioFileRead();
         if (res >= 0) break;
-        if (timeout < millis()) {
+        if (millis() - start > timeout_ms) {
             AUDIO_LOG_ERROR("timeout");
             return -1;
         }
@@ -6066,14 +6074,14 @@ int32_t Audio::audioFileRead(uint8_t* buff, size_t len) {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 int32_t Audio::audioFileRead(uint8_t* buff, size_t len, uint16_t timeout_ms) {
 
-    uint32_t timeout = millis() + timeout_ms;
+    uint32_t start = millis();
     int32_t  bytes_has_read = 0;
     uint8_t  cnt = 0;
     while (bytes_has_read < len) {
         int32_t res = audioFileRead(buff + bytes_has_read, len - bytes_has_read);
         if (res <= 0) { vTaskDelay(10 / portTICK_PERIOD_MS); }
         if (res > 0) { bytes_has_read += res; }
-        if (timeout < millis()) {
+        if (millis() - start > timeout_ms) {
             AUDIO_LOG_ERROR("timeout, len: {} != bytes_has_read: {}", len, bytes_has_read);
             return -1;
         }
@@ -6491,7 +6499,7 @@ int32_t Audio::getI2sPort() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::gain_ramp() {
     static uint32_t t = millis();
-    if (t + 50 > millis()) { return; }
+    if (millis() - t < 50) { return; }
     t = millis();
 
     settings.VOL_FADING_SPEED = std::clamp(settings.VOL_FADING_SPEED, (uint8_t)1, (uint8_t)100);
@@ -7277,7 +7285,7 @@ int32_t Audio::getChunkSize(uint16_t* readedBytes, bool first) {
 
     AUDIO_LOG_DEBUG("chunkSize {}", chunkSize);
     if (chunkSize == -1) {
-        if (m_gchs.timeStamp + 3000 < millis()) {
+        if (millis() - m_gchs.timeStamp > 3000) {
             AUDIO_LOG_WARN("timeout while get next chunkSize");
             m_gchs.timeStamp = millis();
         }
@@ -7438,7 +7446,7 @@ bool Audio::streamDetection(uint32_t bytesAvail) {
     }
 
     // Low buffer for 2 seconds?
-    if (m_sdet.cnt_slow && m_sdet.tmr_slow + 2000 < millis()) {
+    if (m_sdet.cnt_slow && millis() - m_sdet.tmr_slow > 2000) {
 
         m_sdet.tmr_slow = millis();
 
@@ -7965,8 +7973,7 @@ void Audio::performAudioTask() {
         xSemaphoreTake(mutex_audioTask, 0.3 * configTICK_RATE_HZ);
         playAudioData();
         xSemaphoreGive(mutex_audioTask);
-        if (m_gain_ramp_timer + 1000 < millis()) m_gain_ramp_timer = millis(); // if millis() overflow
-        if (m_gain_ramp_timer + 50 <= millis()) {
+        if (millis() - m_gain_ramp_timer >= 50) {
             gain_ramp();
             m_gain_ramp_timer = millis();
         }
