@@ -3394,15 +3394,21 @@ void Audio::loop() {
                 }
                 break;
             case AUDIO_PLAYLISTINIT:
-                if (readPlayListData())
+                if (readPlayListData()) {
+                    m_lVar.pl_errors = 0;
                     break;
-                else { // readPlayListData == false means connect to m3u8 URL
+                } else if (++m_lVar.pl_errors == 3) { // asking again and again would not end
+                    AUDIO_LOG_ERROR("the playlist could not be read");
+                    stopSong();
+                    break;
+                } else { // readPlayListData == false means connect to m3u8 URL
                     httpPrint(m_m3u8_host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER; // we have a new playlist now
                     break;
                 }
             case AUDIO_PLAYLISTDATA:
                 host = parsePlaylist_M3U8();
+                if (!m_f_running) break; // the playlist was refused
                 if (host.valid()) { // host contains the next playlist URL
                     httpPrint(host.get());
                     m_dataMode = HTTP_RESPONSE_HEADER;
@@ -3579,6 +3585,7 @@ exit:
     m_playlistContent.clear();
     m_playlistContent.shrink_to_fit();
     getChunkSize(0, true);
+    m_client->stop(); // the rest of the playlist may still be on its way, the next response must not be read behind it
     return false;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————-
@@ -3905,6 +3912,11 @@ ps_ptr<char> Audio::parsePlaylist_M3U8() {
         for (uint32_t i = 0; i < lines; i++) {
             // AUDIO_LOG_INFO("pl{} = {}", i, m_playlistContent[i].get());
             if (m_playlistContent[i].starts_with("#EXT-X-STREAM-INF:")) { f_haveRedirection = true; /*AUDIO_LOG_ERROR("we have a redirection");*/ }
+            if (m_playlistContent[i].starts_with("#EXT-X-MAP:")) { // fMP4 segments, their frames have no ADTS header
+                AUDIO_LOG_ERROR("HLS with fMP4 segments (EXT-X-MAP) not supported");
+                stopSong();
+                return {};
+            }
             if (addNextLine) {
                 if (m_playlistContent[i].starts_with("#EXT-X-PROGRAM-DATE-TIME:")) continue; // skip this line
                 addNextLine = false;
@@ -4773,6 +4785,7 @@ std::vector<ps_ptr<char>> Audio::readHeader() {
 
     const uint32_t start = millis();
     uint32_t       tail = 0; // the last four bytes read, to find the end of the header also when the buffer is full
+    size_t         overflow = 0; // bytes read after the buffer was full
 
     while (true) { // read the header first and store it in m_httpRespHdrBuff
         int c = audioFileRead();
@@ -4792,6 +4805,11 @@ std::vector<ps_ptr<char>> Audio::readHeader() {
         } else if (pos == m_httpRespHdrBuff.size() - 1) { // header longer than the buffer: read on to its end, so that the stream data starts in the right place
             AUDIO_LOG_WARN("responseHeaderline overflow");
             pos++;
+        } else if (++overflow > 4 * m_httpRespHdrBuff.size()) { // this is not a header, and reading on would never give the other tasks a turn
+            AUDIO_LOG_ERROR("no end of the response header");
+            m_client->stop();
+            hdr_lines.clear();
+            return hdr_lines;
         }
         if (tail == 0x0D0A0D0A || (tail & 0xFFFF) == 0x0A0A) break;
     }
