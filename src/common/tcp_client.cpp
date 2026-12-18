@@ -213,12 +213,31 @@ bool TCP_Client::connected() {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// esp-tls insists on a way to check the server; this one sets "no check". It takes the place of esp_crt_bundle_attach.
+static esp_err_t attachNoCertCheck(void* conf) {
+    mbedtls_ssl_conf_authmode(static_cast<mbedtls_ssl_config*>(conf), MBEDTLS_SSL_VERIFY_NONE);
+    return ESP_OK;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeoutMs) {
 
     if (!host || host[0] == '\0') {
         AUDIO_LOG_ERROR("connect without host name");
         return false;
     }
+
+    bool certRefused = false;
+    if (connectOnce(host, port, timeoutMs, m_certCheck != CertCheck::NONE, &certRefused)) return true;
+
+    // the certificate was refused (not a timeout or a network error): with LOG the connection is made anyway
+    if (m_certCheck == CertCheck::LOG && certRefused) {
+        AUDIO_LOG_WARN("certificate of {}:{} did not pass the check, connecting without a check", host, port);
+        return connectOnce(host, port, timeoutMs, false, &certRefused);
+    }
+    return false;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+bool TCP_ClientSecure::connectOnce(const char* host, uint16_t port, uint32_t timeoutMs, bool verify, bool* certRefused) {
 
     stop();
 
@@ -229,7 +248,7 @@ bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeout
     }
 
     esp_tls_cfg_t cfg = {};
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.crt_bundle_attach = verify ? esp_crt_bundle_attach : attachNoCertCheck;
     cfg.timeout_ms = static_cast<int>(timeoutMs);
 
     const int rc = esp_tls_conn_new_sync(host, static_cast<int>(strlen(host)), port, &cfg, m_tls);
@@ -239,6 +258,7 @@ bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeout
         esp_tls_error_handle_t errHandle = nullptr;
         if (esp_tls_get_error_handle(m_tls, &errHandle) == ESP_OK && errHandle) esp_tls_get_and_clear_last_error(errHandle, &tlsCode, &certFlags);
         AUDIO_LOG_ERROR("Failed to establish a TLS connection to {}:{}, mbedtls -0x{:04x}, Certificate Flags 0x{:x}", host, port, -tlsCode, certFlags);
+        *certRefused = certFlags != 0 || tlsCode == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED || tlsCode == -MBEDTLS_ERR_X509_CERT_VERIFY_FAILED; // esp-tls stores the code without its sign
         stop();
         return false;
     }
@@ -252,8 +272,21 @@ bool TCP_ClientSecure::connect(const char* host, uint16_t port, uint32_t timeout
     const int flags = lwip_fcntl(fd, F_GETFL, 0);
     lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
+    m_net.fd = fd;
+    mbedtls_ssl_set_bio(static_cast<mbedtls_ssl_context*>(esp_tls_get_ssl_context(m_tls)), &m_net, mbedtls_net_send, recvWholeHeader, nullptr);
+
     AUDIO_LOG_INFO("connected with {}:{}", host, port);
     return true;
+}
+// —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+// A record header that has arrived only in part stays in the socket until it is complete. The socket does not block, and with
+// CONFIG_MBEDTLS_DYNAMIC_BUFFER mbedtls reads the header into a temporary buffer: the part read before "no data yet" would be lost.
+int TCP_ClientSecure::recvWholeHeader(void* ctx, unsigned char* buf, size_t len) {
+    if (len <= TLS_RECORD_HEADER_LEN) {
+        int count = 0;
+        if (lwip_ioctl(static_cast<mbedtls_net_context*>(ctx)->fd, FIONREAD, &count) == 0 && count > 0 && static_cast<size_t>(count) < len) return MBEDTLS_ERR_SSL_WANT_READ;
+    }
+    return mbedtls_net_recv(ctx, buf, len);
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void TCP_ClientSecure::stop() {

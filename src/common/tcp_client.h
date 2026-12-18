@@ -5,6 +5,7 @@
 #include <esp_tls.h>
 #include <lwip/netdb.h>
 #include <lwip/sockets.h>
+#include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <stdio.h>
 
@@ -19,6 +20,7 @@ constexpr uint32_t   MS_PER_SECOND = 1000;      ///< milliseconds per second
 constexpr uint32_t   US_PER_MS = 1000;          ///< microseconds per millisecond
 constexpr size_t     RECV_CHUNK_MAX = 1436;     ///< upper limit per recv call; a TCP segment size similar to that of Arduino
 constexpr TickType_t SEND_RETRY_DELAY = 1;      ///< wait time in ticks between two transmission attempts when the buffer is full
+constexpr size_t     TLS_RECORD_HEADER_LEN = 5; ///< length of a TLS record header
 
 #define ANSI_ESC_RESET   "\033[0m"
 #define ANSI_ESC_BLACK   "\033[30m"
@@ -94,11 +96,20 @@ class TCP_Client : public Network_Client {
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 
 class TCP_ClientSecure : public Network_Client {
+  public:
+    /// How the server certificate is checked: VERIFY against the built-in bundle (a server that fails is refused),
+    /// NONE not at all, LOG against the bundle, but a server that fails is still connected to, with a warning in the log
+    enum class CertCheck : uint8_t { VERIFY, NONE, LOG };
+
   private:
+    CertCheck m_certCheck = CertCheck::VERIFY;
     uint32_t m_timeoutMs = 250;    ///< Zeitgrenze für Lesen und Schreiben in Millisekunden
     esp_tls* m_tls = nullptr;      ///< esp-tls-Handle, nullptr wenn keine Verbindung offen ist
     bool     m_fatalError = false; ///< true nach einem harten TLS-Fehler, connected() meldet dann false
     bool     m_peerClosed = false; ///< true, wenn die Gegenseite die Verbindung geschlossen hat, connected() meldet dann false
+    mbedtls_net_context m_net = {SOCKET_INVALID}; ///< socket of the TLS connection, for the receive callback
+
+    static int recvWholeHeader(void* ctx, unsigned char* buf, size_t len);
 
   public:
     TCP_ClientSecure() = default;
@@ -125,5 +136,10 @@ class TCP_ClientSecure : public Network_Client {
     void setTimeout(uint32_t ms) override;
     // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
     bool connected() override;
+    // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
+    void setCertCheck(CertCheck mode) { m_certCheck = mode; }
+
+  private:
+    bool connectOnce(const char* host, uint16_t port, uint32_t timeoutMs, bool verify, bool* certRefused);
 };
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
