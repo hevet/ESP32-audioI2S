@@ -138,15 +138,17 @@ class Audio {
         bool        rangeOnFollowUp;   // ... and with the requests that follow
         const char* extraHeaders;      // complete lines for every request, e.g. "Referer: https://example.org/\r\n"; nullptr = none
         CertCheck   certCheck;         // how an https server's certificate is checked
+        const char* proxy;             // a proxy for all streams, e.g. "http://192.168.1.10:3128" (https through a CONNECT tunnel); nullptr = none
     };
+    static constexpr uint16_t    PROXY_PORT = 3128; // of a proxy given without a port
     static constexpr const char* UA_BROWSER = "Mozilla/5.0 (X11; Linux x86_64) Chrome/146.0.0.0 Safari/537.36";
     static constexpr const char* UA_VLC = "VLC/3.0.21 LibVLC/3.0.21 AppleWebKit/537.36 (KHTML, like Gecko)";
     // What the library does when nothing is set (as before this option existed)
-    static constexpr RequestPolicy POLICY_CURRENT = {UA_BROWSER, nullptr, UA_VLC, false, true, nullptr, CertCheck::VERIFY};
+    static constexpr RequestPolicy POLICY_CURRENT = {UA_BROWSER, nullptr, UA_VLC, false, true, nullptr, CertCheck::VERIFY, nullptr};
     // Release 4.0.0: every request after the first one as VLC, Range only in the first request, certificates not checked
-    static constexpr RequestPolicy POLICY_V4_0_0 = {UA_BROWSER, UA_VLC, nullptr, true, false, nullptr, CertCheck::NONE};
+    static constexpr RequestPolicy POLICY_V4_0_0 = {UA_BROWSER, UA_VLC, nullptr, true, false, nullptr, CertCheck::NONE, nullptr};
     // Release 4.0.1: browser User-Agent throughout, VLC only as the second try, Range only in the first request
-    static constexpr RequestPolicy POLICY_V4_0_1 = {UA_BROWSER, nullptr, UA_VLC, true, false, nullptr, CertCheck::NONE};
+    static constexpr RequestPolicy POLICY_V4_0_1 = {UA_BROWSER, nullptr, UA_VLC, true, false, nullptr, CertCheck::NONE, nullptr};
     void        setRequestPolicy(const RequestPolicy& policy);
     bool        setAudioPlayTime(uint16_t sec);
     bool        setTimeOffset(int sec);
@@ -205,6 +207,8 @@ class Audio {
     void                      htmlToUTF8(char* str);
     void                      setDefaults(); // free buffers and set defaults
     void                      appendPolicyHeaders(ps_ptr<char>& rqh, bool followUp);
+    bool                      connectClient(const char* host, uint16_t port);
+    const char*               proxyPrefix(const char* rqh_host);
     int32_t                   audioFileRead();
     int32_t                   audioFileRead(uint16_t timeout_ms);
     int32_t                   audioFileRead(uint8_t* buff, size_t len);
@@ -290,6 +294,7 @@ class Audio {
     bool                   readID3V1Tag();
     int32_t                newInBuffStart(int32_t resumeFilePos);
     bool                   streamDetection(uint32_t bytesAvail, bool serverClosed = false);
+    bool                   oggPageComplete(const uint8_t* data, size_t len);
     uint32_t               m4a_correctResumeFilePos();
     int32_t                ogg_correctResumeFilePos();
     int32_t                flac_correctResumeFilePos();
@@ -388,6 +393,7 @@ class Audio {
         bool         ANTI_AUTOMUTE = false;            // deactivate DAC Zero-Data-Detect-Mechanism, e.g. PCM510xA (after 1025 LRCKs with zero I2S)
         uint8_t      VOL_FADING_SPEED = 10;            // mute, volume fading 1 (fast) ... 100 (slow)
         uint32_t     BUFFER_TRESHOLD_HLS = UINT16_MAX; // Level at which the HLS-TS stream starts and is reloaded
+        uint16_t     OGG_STREAM_START_MS = 2000;       // an Ogg stream that brings less than 64 KB in this time (ms) starts after it
         bool         BT_SOURCE = false;                // activate Bluetooth source (only ESP32_S31)
         ps_ptr<char> BT_DEV_NANE = "";                 // set the name of your BT speaker;
         uint16_t     FILE_LOOP_COUNTER = 0;            // repeats local files n times
@@ -528,6 +534,7 @@ class Audio {
     bool     m_f_decode_ready = false;          // if true data for decode are ready
     bool     m_f_eof = false;                   // end of file
     bool     m_f_lockInBuffer = false;          // lock inBuffer for manipulation
+    bool     m_f_stopRequested = false;         // the decoding task has refused the stream, loop() stops it
     bool     m_f_audioTaskIsDecoding = false;   //
     bool     m_f_acceptRanges = false;          //
     bool     m_f_reset_m3u8Codec = true;        // reset codec for m3u8 stream
@@ -541,6 +548,9 @@ class Audio {
         ps_ptr<char> extraHeaders;
         bool         rangeOnFirst = false;
         bool         rangeOnFollowUp = true;
+        ps_ptr<char> proxyHost;     // from proxy
+        uint16_t     proxyPort = PROXY_PORT;
+        ps_ptr<char> requestPrefix; // see proxyPrefix()
     } m_policy;
     uint32_t m_audioCurrentTime = 0; // seconds
     uint32_t m_audioDataStart = 0;   // in bytes
