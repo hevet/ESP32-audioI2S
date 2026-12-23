@@ -4,8 +4,8 @@
 
     Created on: 28.10.2018                                                                                                  */
 char audioI2SVers[] = "\
-    Version 4.0.1t                                                                                                                         ";
-/*  Updated on: Dec 21, 2026
+    Version 4.0.1u                                                                                                                         ";
+/*  Updated on: Dec 23, 2026
 
     Author: Wolle (schreibfaul1)
     Audio library for ESP32, ESP32-S3 or ESP32-P4
@@ -50,10 +50,10 @@ __attribute__((weak)) void audio_process_raw_samples(int32_t* outBuff, int16_t v
     // Default: do nothing. User can provide their own implementation to process audio data.
 }
 //-------------------------------------------------------------------------------------------------------------------
-static bool IRAM_ATTR i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx) {
+bool IRAM_ATTR Audio::i2s_tx_sent_callback(i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx) {
     Audio* audio = static_cast<Audio*>(user_ctx);
-    audio->m_dmaFreeDesc.fetch_add(1);
-    return false; // keine höhere Task geweckt
+    audio->m_dmaSentDesc.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
@@ -115,7 +115,7 @@ esp_err_t Audio::I2Sstart() {
     if (!m_f_i2s_channel_enabled) {
         err = i2s_channel_enable(m_i2s_tx_handle);
         if (err == ESP_OK) m_f_i2s_channel_enabled = true;
-        m_dmaFreeDesc = settings.DMA_DESC_NUM;
+        m_dmaWritePending = false;
     }
     return err;
 }
@@ -631,7 +631,13 @@ bool Audio::hlsFailover(const char* why) {
     auto cur = dismantle_host(m_currentHost.get());
     auto oth = dismantle_host(otherHost.get());
     if (!(cur.hwoe == oth.hwoe && cur.port == oth.port && cur.ssl == oth.ssl)) return false;
-    if (m_f_lastRequestPl) { m_plClient.stop(); m_plClientSecure.stop(); } else { client.stop(); clientsecure.stop(); } // the connection that failed
+    if (m_f_lastRequestPl) {
+        m_plClient.stop();
+        m_plClientSecure.stop();
+    } else {
+        client.stop();
+        clientsecure.stop();
+    } // the connection that failed
     m_f_failoverTried = true;
     info(*this, Audio::evt_info, "HLS: request failed ({}), using the other connection", why);
     uint8_t& inARow = m_f_lastRequestPl ? m_plFailovers : m_segFailovers;
@@ -697,7 +703,7 @@ bool Audio::httpPrint(const char* host) {
         const bool sameServer = seg.hwoe == hwoe && seg.port == port && seg.ssl == m_f_ssl; // the playlist is on the server of the segments
         if (m_policy.hlsExtraConnection == HLS_EXTRA_CONN_OTHER_HOST) {
             if (sameServer) f_pl = false; // one connection serves both
-        } else if (!m_f_plFirstDone) { // HLS_EXTRA_CONN_ALWAYS: the first media playlist request goes over the open connection, the extra connection comes at the first reload
+        } else if (!m_f_plFirstDone) {    // HLS_EXTRA_CONN_ALWAYS: the first media playlist request goes over the open connection, the extra connection comes at the first reload
             m_f_plFirstDone = true;
             if (sameServer) f_pl = false;
         }
@@ -763,7 +769,7 @@ bool Audio::httpPrint(const char* host) {
         if (!connectClient(hwoe.get(), port)) {
             if (f_hls2 && hlsFailover("connect")) return httpPrint(host);
             if (f_hls2 && (f_pl || m_plClient.connected() || m_plClientSecure.connected())) { // two connections in use: go on with one
-                m_plClient.stop(); // the playlist connection failed, or it may be what the server objects to; the segment connection stays
+                m_plClient.stop();                                                            // the playlist connection failed, or it may be what the server objects to; the segment connection stays
                 m_plClientSecure.stop();
                 m_plHost.reset();
                 m_f_lastRequestPl = false;
@@ -3390,8 +3396,14 @@ void Audio::playChunk() {
     if (SamplesBuff.bufferFilled() == 0) return; // nothing to do
 
     if (m_f_firstChunkCall) {
+        // Allow one full DMA cycle after the previous stream's last write.
+        // Unsigned subtraction also works across a callback counter wrap.
+        if (m_dmaWritePending) {
+            const uint32_t elapsed = m_dmaSentDesc.load(std::memory_order_relaxed) - m_dmaSentAtLastWrite;
+            if (elapsed < m_i2s_chan_cfg.dma_desc_num) return;
+            m_dmaWritePending = false;
+        }
         m_f_firstChunkCall = false;
-        m_dmaFreeDesc = 0;
     }
 
     // --------------------------------- prepare Bluetooth -----------------------------------------
@@ -3418,56 +3430,63 @@ void Audio::playChunk() {
     bool continueI2S = true;
     m_plCh.err = ESP_OK;
 
-    if (SamplesBuff.bufferFilled()) {
-        if (m_dmaFreeDesc.load(std::memory_order_acquire) > settings.DMA_DESC_NUM) m_dmaFreeDesc = 0; // empty run
-
-        while (m_dmaFreeDesc.load(std::memory_order_acquire) > 0) { // m_dmaFreeDesc is atomic!
-
-            //------------------------------------------------------------------------------------------------------
-            // RingBuffer -> m_i2sWorkBuff
-            //------------------------------------------------------------------------------------------------------
-            size_t readWords = std::min(SamplesBuff.bufferFilled(), m_work_words);
-            readWords &= ~static_cast<size_t>(1);
-            if (readWords == 0) break;
-            SamplesBuff.peek_words(m_i2sWorkBuff.get(), readWords);
-            //-------------------------------------------------------------------------------------------------------
-            // samples manipulation
-            //-------------------------------------------------------------------------------------------------------
-            audio_process_raw_samples(m_i2sWorkBuff.get(), readWords);
-
-            if (settings.VU_LEVEL) calculateVUlevel(m_i2sWorkBuff.get(), readWords);
-            if (settings.SPECTRUM) calculateSpectrum(m_i2sWorkBuff.get(), readWords);
-            if (settings.IIR_FILTER) IIR_filter(m_i2sWorkBuff.get(), readWords);
-            if (m_f_forceMono) stereo2mono(m_i2sWorkBuff.get(), readWords);
-            if (settings.VOLUME_CONTROL) Gain(m_i2sWorkBuff.get(), readWords);
-            if (settings.ANTI_AUTOMUTE) antiAutoMute(m_i2sWorkBuff.get(), readWords);
-            if (bt_source.connected()) bt_source.getChunk(m_i2sWorkBuff.get(), readWords);
-
-            audio_process_i2s(m_i2sWorkBuff.get(), (int32_t)readWords, &continueI2S);
-            //--------------------------------------------------------------------------------------------------------
-            // m_i2sWorkBuff -> I2S
-            //--------------------------------------------------------------------------------------------------------
-
-            size_t bytesConsumed = 0, wordsConsumed = 0;
-            if (continueI2S) {
-                size_t validBytes = readWords * sizeof(int32_t);
-                m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
-                wordsConsumed = bytesConsumed / sizeof(int32_t); // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
-            } else {
-                wordsConsumed = readWords;
-            }
-
-            if (wordsConsumed == 0) {
-                AUDIO_LOG_DEBUG("i2s write err={:X} consumed={} freeDesc={}", m_plCh.err, bytesConsumed, m_dmaFreeDesc.load());
-                m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
-                break;
-            }
-
-            if (wordsConsumed != readWords) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int32_t)); }
-
-            SamplesBuff.wordsConsumed(wordsConsumed);
-            m_dmaFreeDesc.fetch_sub(1, std::memory_order_release);
+    constexpr uint32_t maxWaterMark = 90;
+    while (SamplesBuff.bufferFilled()) {
+        i2s_tuning_info_t info{};
+        const esp_err_t err = i2s_channel_tune_rate(m_i2s_tx_handle, nullptr, &info);
+        if (err != ESP_OK) {
+            AUDIO_LOG_ERROR("Cannot read I2S DMA water mark: {:X}", err);
+            break;
         }
+        if (info.water_mark >= maxWaterMark) break;
+
+        //------------------------------------------------------------------------------------------------------
+        // RingBuffer -> m_i2sWorkBuff
+        //------------------------------------------------------------------------------------------------------
+        size_t readWords = std::min(SamplesBuff.bufferFilled(), m_work_words);
+        readWords &= ~static_cast<size_t>(1);
+        if (readWords == 0) break;
+        SamplesBuff.peek_words(m_i2sWorkBuff.get(), readWords);
+        //-------------------------------------------------------------------------------------------------------
+        // samples manipulation
+        //-------------------------------------------------------------------------------------------------------
+        audio_process_raw_samples(m_i2sWorkBuff.get(), readWords);
+
+        if (settings.VU_LEVEL) calculateVUlevel(m_i2sWorkBuff.get(), readWords);
+        if (settings.SPECTRUM) calculateSpectrum(m_i2sWorkBuff.get(), readWords);
+        if (settings.IIR_FILTER) IIR_filter(m_i2sWorkBuff.get(), readWords);
+        if (m_f_forceMono) stereo2mono(m_i2sWorkBuff.get(), readWords);
+        if (settings.VOLUME_CONTROL) Gain(m_i2sWorkBuff.get(), readWords);
+        if (settings.ANTI_AUTOMUTE) antiAutoMute(m_i2sWorkBuff.get(), readWords);
+        if (bt_source.connected()) bt_source.getChunk(m_i2sWorkBuff.get(), readWords);
+
+        audio_process_i2s(m_i2sWorkBuff.get(), (int32_t)readWords, &continueI2S);
+        //--------------------------------------------------------------------------------------------------------
+        // m_i2sWorkBuff -> I2S
+        //--------------------------------------------------------------------------------------------------------
+
+        size_t bytesConsumed = 0, wordsConsumed = 0;
+        if (continueI2S) {
+            size_t validBytes = readWords * sizeof(int32_t);
+            m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
+            if (bytesConsumed > 0) {
+                m_dmaSentAtLastWrite = m_dmaSentDesc.load(std::memory_order_relaxed);
+                m_dmaWritePending = true;
+            }
+            wordsConsumed = bytesConsumed / sizeof(int32_t); // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
+        } else {
+            wordsConsumed = readWords;
+        }
+
+        if (wordsConsumed == 0) {
+            AUDIO_LOG_DEBUG("i2s write err={:X} consumed={}", m_plCh.err, bytesConsumed);
+            break;
+        }
+
+        if (wordsConsumed != readWords) { AUDIO_LOG_WARN("partial write: {} / {}", bytesConsumed, readWords * sizeof(int32_t)); }
+
+        SamplesBuff.wordsConsumed(wordsConsumed);
+        if (m_plCh.err != ESP_OK) break;
     }
 
     //------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3596,10 +3615,10 @@ bool Audio::readPlayListData() {
     uint32_t     ctl = 0;
     size_t       plSize = 0;
     uint32_t     t = millis();
-    ps_ptr<char> rb;            // read buffer, the connection is read in blocks
-    size_t       rbLen = 0;     // bytes in rb
-    size_t       rbPos = 0;     // next byte in rb
-    int32_t      firstSeg = -1;             // index in m_playlistContent of the first #EXTINF
+    ps_ptr<char> rb;                            // read buffer, the connection is read in blocks
+    size_t       rbLen = 0;                     // bytes in rb
+    size_t       rbPos = 0;                     // next byte in rb
+    int32_t      firstSeg = -1;                 // index in m_playlistContent of the first #EXTINF
     int32_t      lastSeg[4] = {-1, -1, -1, -1}; // index in m_playlistContent of the latest #EXTINF lines, newest last
     bool         f_lastPlayedFound = false;
     const size_t rbSize = 4096;
@@ -5936,7 +5955,7 @@ int Audio::sendBytes(uint8_t* data, size_t len) {
 
     m_sbyt.bytesLeft = len;
 
-    if (!m_f_decode_ready) return 0;                                        // find sync first
+    if (!m_f_decode_ready) return 0; // find sync first
 
     //-----------------------------------------------------------------
     res = m_decoder->decode(data, &m_sbyt.bytesLeft, m_outBuff.get());
@@ -6589,7 +6608,7 @@ void Audio::reconfigI2S() {
     }
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
     i2s_channel_enable(m_i2s_tx_handle);
-    m_dmaFreeDesc = settings.DMA_DESC_NUM;
+    m_dmaWritePending = false;
 }
 // —————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————————
 void Audio::calculateVUlevel(int32_t* buff, size_t len) {
