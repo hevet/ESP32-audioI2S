@@ -113,6 +113,7 @@ esp_err_t Audio::I2Sstart() {
     zeroI2Sbuff();
     esp_err_t err = ESP_FAIL;
     if (!m_f_i2s_channel_enabled) {
+        m_dmaSentAtEnable = m_dmaSentDesc.load(std::memory_order_relaxed);
         err = i2s_channel_enable(m_i2s_tx_handle);
         if (err == ESP_OK) m_f_i2s_channel_enabled = true;
         m_dmaWritePending = false;
@@ -3428,6 +3429,8 @@ void Audio::playChunk() {
     }
     // ----------------------------------------------------------------------------------------------
 
+    if (m_dmaSentDesc.load(std::memory_order_relaxed) == m_dmaSentAtEnable) return; // no free buffer until the first one has been sent
+
     bool continueI2S = true;
     m_plCh.err = ESP_OK;
 
@@ -3467,17 +3470,14 @@ void Audio::playChunk() {
         //--------------------------------------------------------------------------------------------------------
 
         size_t bytesConsumed = 0, wordsConsumed = 0;
-        if (continueI2S) {
-            size_t validBytes = readWords * sizeof(int32_t);
-            m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
-            if (bytesConsumed > 0) {
-                m_dmaSentAtLastWrite = m_dmaSentDesc.load(std::memory_order_relaxed);
-                m_dmaWritePending = true;
-            }
-            wordsConsumed = bytesConsumed / sizeof(int32_t); // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
-        } else {
-            wordsConsumed = readWords;
+        size_t validBytes = readWords * sizeof(int32_t);
+        if (!continueI2S) memset(m_i2sWorkBuff.get(), 0, validBytes); // the application has the samples, silence paces the decoder
+        m_plCh.err = i2s_channel_write(m_i2s_tx_handle, m_i2sWorkBuff.get(), validBytes, &bytesConsumed, 10);
+        if (bytesConsumed > 0) {
+            m_dmaSentAtLastWrite = m_dmaSentDesc.load(std::memory_order_relaxed);
+            m_dmaWritePending = true;
         }
+        wordsConsumed = continueI2S ? bytesConsumed / sizeof(int32_t) : readWords; // `bytesConsumed` is a multiple of 4, given that there are 4 bytes per sample
 
         if (wordsConsumed == 0) {
             AUDIO_LOG_DEBUG("i2s write err={:X} consumed={}", m_plCh.err, bytesConsumed);
@@ -6608,6 +6608,7 @@ void Audio::reconfigI2S() {
         m_i2s_std_cfg.clk_cfg.sample_rate_hz = m_i2s_items.sampleRate;
     }
     i2s_channel_reconfig_std_clock(m_i2s_tx_handle, &m_i2s_std_cfg.clk_cfg);
+    m_dmaSentAtEnable = m_dmaSentDesc.load(std::memory_order_relaxed);
     i2s_channel_enable(m_i2s_tx_handle);
     m_dmaWritePending = false;
 }
